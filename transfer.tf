@@ -403,8 +403,13 @@ resource "aws_elastic_beanstalk_environment" "transfer" {
     }
   }
 
+  # The client id is the module's: it belongs to the client created above, so the module's entry comes last and
+  # wins the merge. The transfer variable's validation rejects the key, so a value set in the environment map fails
+  # the plan instead of being dropped without a word.
   dynamic "setting" {
-    for_each = var.transfer.environment
+    for_each = merge(var.transfer.environment, {
+      COGNITO_CLIENT_ID = aws_cognito_user_pool_client.transfer[0].id
+    })
 
     content {
       namespace = "aws:elasticbeanstalk:application:environment"

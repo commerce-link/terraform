@@ -633,4 +633,9 @@ variable "transfer" {
     environment                = map(string)
   })
   default = null
+
+  validation {
+    condition     = var.transfer == null ? true : !contains(keys(var.transfer.environment), "COGNITO_CLIENT_ID")
+    error_message = "transfer.environment must not set COGNITO_CLIENT_ID: the module sets it to the transfer Cognito client it creates."
+  }
 }
