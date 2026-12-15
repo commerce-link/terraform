@@ -1,0 +1,455 @@
+# Transfer: a separate application that copies marketplace offers between a store's marketplace channels. It signs
+# users in through the app's Cognito user pool and reads the app's store data, but runs in its own Beanstalk
+# environment on its own domain.
+#
+# Everything lives in this file and is switched on by var.transfer, so that the imported production state of the
+# app resources stays untouched: no app resource is changed, renamed or turned into a counted one.
+
+# --- Sign-in -----------------------------------------------------------------------------------------------------
+
+resource "aws_cognito_user_pool_client" "transfer" {
+  count = var.transfer == null ? 0 : 1
+
+  name         = "${local.name_prefix}-transfer"
+  user_pool_id = aws_cognito_user_pool.app.id
+
+  generate_secret                      = true
+  prevent_user_existence_errors        = "ENABLED"
+  supported_identity_providers         = ["COGNITO"]
+  allowed_oauth_flows_user_pool_client = true
+  allowed_oauth_flows                  = ["code"]
+  allowed_oauth_scopes                 = var.cognito_allowed_oauth_scopes
+  callback_urls                        = ["https://${var.transfer.domain}/login/oauth2/code/cognito"]
+  logout_urls                          = ["https://${var.transfer.domain}/logout-success"]
+
+  explicit_auth_flows = [
+    "ALLOW_ADMIN_USER_PASSWORD_AUTH",
+    "ALLOW_REFRESH_TOKEN_AUTH",
+    "ALLOW_USER_SRP_AUTH",
+    "ALLOW_USER_AUTH"
+  ]
+
+  access_token_validity  = 480
+  id_token_validity      = 480
+  refresh_token_validity = 5
+
+  token_validity_units {
+    access_token  = "minutes"
+    id_token      = "minutes"
+    refresh_token = "days"
+  }
+
+  depends_on = [aws_cognito_resource_server.app]
+}
+
+resource "aws_secretsmanager_secret" "transfer_cognito_client_secret" {
+  count = var.transfer == null ? 0 : 1
+
+  name        = "transfer-cognito-client-secret"
+  description = "CommerceLink Transfer Cognito OAuth client secret."
+}
+
+resource "aws_secretsmanager_secret_version" "transfer_cognito_client_secret" {
+  count = var.transfer == null ? 0 : 1
+
+  secret_id     = aws_secretsmanager_secret.transfer_cognito_client_secret[0].id
+  secret_string = aws_cognito_user_pool_client.transfer[0].client_secret
+}
+
+# --- Instance role -----------------------------------------------------------------------------------------------
+
+# Transfer gets its own role instead of the app's, which can write every table, secret and parameter. Transfer only
+# reads the app's store data and marketplace credentials: it never writes a store and never refreshes a marketplace
+# token (the app does), so it has no write rights outside its own Transfer* tables.
+
+resource "aws_iam_role" "transfer" {
+  count = var.transfer == null ? 0 : 1
+
+  name               = "${local.name_prefix}-transfer"
+  assume_role_policy = data.aws_iam_policy_document.app_assume_role.json
+}
+
+resource "aws_iam_instance_profile" "transfer" {
+  count = var.transfer == null ? 0 : 1
+
+  name = "${local.name_prefix}-transfer"
+  role = aws_iam_role.transfer[0].name
+}
+
+resource "aws_iam_role_policy_attachment" "transfer_beanstalk_web_tier" {
+  count = var.transfer == null ? 0 : 1
+
+  role       = aws_iam_role.transfer[0].name
+  policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/AWSElasticBeanstalkWebTier"
+}
+
+resource "aws_iam_role_policy_attachment" "transfer_cloudwatch_agent" {
+  count = var.transfer == null ? 0 : 1
+
+  role       = aws_iam_role.transfer[0].name
+  policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/CloudWatchAgentServerPolicy"
+}
+
+locals {
+  transfer_arn_suffix = "${var.aws_region}:${data.aws_caller_identity.current.account_id}"
+}
+
+data "aws_iam_policy_document" "transfer" {
+  statement {
+    sid       = "DynamoDbReadStores"
+    actions   = ["dynamodb:GetItem"]
+    resources = ["arn:${data.aws_partition.current.partition}:dynamodb:${local.transfer_arn_suffix}:table/Stores"]
+  }
+
+  statement {
+    sid     = "DynamoDbTransferTables"
+    actions = ["dynamodb:*"]
+    resources = [
+      "arn:${data.aws_partition.current.partition}:dynamodb:${local.transfer_arn_suffix}:table/Transfer*",
+      "arn:${data.aws_partition.current.partition}:dynamodb:${local.transfer_arn_suffix}:table/Transfer*/index/*",
+    ]
+  }
+
+  statement {
+    sid     = "SecretsManagerReadMarketplaceAndClientSecret"
+    actions = ["secretsmanager:GetSecretValue"]
+    resources = [
+      "arn:${data.aws_partition.current.partition}:secretsmanager:${local.transfer_arn_suffix}:secret:*_marketplace-*",
+      "arn:${data.aws_partition.current.partition}:secretsmanager:${local.transfer_arn_suffix}:secret:transfer-cognito-client-secret-*",
+    ]
+  }
+
+  statement {
+    sid       = "SsmReadMarketplaceAccessTokens"
+    actions   = ["ssm:GetParameter"]
+    resources = ["arn:${data.aws_partition.current.partition}:ssm:${local.transfer_arn_suffix}:parameter/*/*_marketplace/access_token"]
+  }
+}
+
+resource "aws_iam_role_policy" "transfer" {
+  count = var.transfer == null ? 0 : 1
+
+  name   = "${local.name_prefix}-transfer"
+  role   = aws_iam_role.transfer[0].id
+  policy = data.aws_iam_policy_document.transfer.json
+}
+
+# --- Certificate and DNS -----------------------------------------------------------------------------------------
+
+# A certificate of its own, so the app's production certificates are not reissued to add the transfer domain.
+resource "aws_acm_certificate" "transfer" {
+  count = var.transfer == null ? 0 : 1
+
+  domain_name       = var.transfer.domain
+  validation_method = "DNS"
+
+  lifecycle {
+    create_before_destroy = true
+
+    precondition {
+      condition     = local.route53_zone_id != null
+      error_message = "transfer needs route53_zone_name: its certificate is validated and its domain published in that zone."
+    }
+  }
+}
+
+resource "aws_route53_record" "transfer_acm_validation" {
+  for_each = var.transfer == null ? {} : {
+    for option in aws_acm_certificate.transfer[0].domain_validation_options : option.domain_name => {
+      name   = option.resource_record_name
+      record = option.resource_record_value
+      type   = option.resource_record_type
+    }
+  }
+
+  allow_overwrite = true
+  zone_id         = local.route53_zone_id
+  name            = each.value.name
+  type            = each.value.type
+  ttl             = 60
+  records         = [each.value.record]
+}
+
+resource "aws_acm_certificate_validation" "transfer" {
+  count = var.transfer == null ? 0 : 1
+
+  certificate_arn         = aws_acm_certificate.transfer[0].arn
+  validation_record_fqdns = [for record in aws_route53_record.transfer_acm_validation : record.fqdn]
+}
+
+resource "aws_route53_record" "transfer" {
+  count = var.transfer == null ? 0 : 1
+
+  zone_id = local.route53_zone_id
+  name    = var.transfer.domain
+  type    = "CNAME"
+  ttl     = 300
+  records = [aws_elastic_beanstalk_environment.transfer[0].endpoint_url]
+}
+
+# --- Beanstalk ---------------------------------------------------------------------------------------------------
+
+# The settings repeat the app environment's on purpose (spec variant A): sharing them would mean reshaping the
+# imported app environment.
+
+resource "aws_elastic_beanstalk_application" "transfer" {
+  count = var.transfer == null ? 0 : 1
+
+  name        = var.transfer.beanstalk_app_name
+  description = "CommerceLink Transfer application"
+
+  appversion_lifecycle {
+    delete_source_from_s3 = true
+    max_age_in_days       = 0
+    max_count             = 50
+    service_role          = aws_iam_role.beanstalk_service.arn
+  }
+}
+
+resource "aws_elastic_beanstalk_environment" "transfer" {
+  count = var.transfer == null ? 0 : 1
+
+  name                = var.transfer.beanstalk_environment_name
+  application         = aws_elastic_beanstalk_application.transfer[0].name
+  solution_stack_name = var.beanstalk_solution_stack_name
+
+  setting {
+    namespace = "aws:elasticbeanstalk:environment"
+    name      = "EnvironmentType"
+    value     = "LoadBalanced"
+    resource  = ""
+  }
+
+  setting {
+    namespace = "aws:elasticbeanstalk:environment"
+    name      = "LoadBalancerType"
+    value     = "application"
+    resource  = ""
+  }
+
+  setting {
+    namespace = "aws:elasticbeanstalk:environment"
+    name      = "ServiceRole"
+    value     = aws_iam_role.beanstalk_service.arn
+    resource  = ""
+  }
+
+  setting {
+    namespace = "aws:autoscaling:launchconfiguration"
+    name      = "IamInstanceProfile"
+    value     = aws_iam_instance_profile.transfer[0].name
+    resource  = ""
+  }
+
+  setting {
+    namespace = "aws:autoscaling:launchconfiguration"
+    name      = "InstanceType"
+    value     = var.transfer.instance_type
+    resource  = ""
+  }
+
+  setting {
+    namespace = "aws:ec2:vpc"
+    name      = "AssociatePublicIpAddress"
+    value     = "false"
+    resource  = ""
+  }
+
+  dynamic "setting" {
+    for_each = var.beanstalk_assign_security_groups ? [aws_security_group.app.id] : []
+
+    content {
+      namespace = "aws:autoscaling:launchconfiguration"
+      name      = "SecurityGroups"
+      value     = setting.value
+      resource  = ""
+    }
+  }
+
+  setting {
+    namespace = "aws:autoscaling:asg"
+    name      = "MinSize"
+    value     = tostring(var.transfer.min_size)
+    resource  = ""
+  }
+
+  setting {
+    namespace = "aws:autoscaling:asg"
+    name      = "MaxSize"
+    value     = tostring(var.transfer.max_size)
+    resource  = ""
+  }
+
+  setting {
+    namespace = "aws:ec2:vpc"
+    name      = "VPCId"
+    value     = aws_vpc.this.id
+    resource  = ""
+  }
+
+  setting {
+    namespace = "aws:ec2:vpc"
+    name      = "Subnets"
+    value     = local.beanstalk_instance_subnets
+    resource  = ""
+  }
+
+  setting {
+    namespace = "aws:ec2:vpc"
+    name      = "ELBSubnets"
+    value     = local.beanstalk_elb_subnets
+    resource  = ""
+  }
+
+  dynamic "setting" {
+    for_each = var.beanstalk_assign_security_groups ? [aws_security_group.alb.id] : []
+
+    content {
+      namespace = "aws:elbv2:loadbalancer"
+      name      = "SecurityGroups"
+      value     = setting.value
+      resource  = ""
+    }
+  }
+
+  dynamic "setting" {
+    for_each = var.beanstalk_managed_security_group ? [aws_security_group.alb.id] : []
+
+    content {
+      namespace = "aws:elbv2:loadbalancer"
+      name      = "ManagedSecurityGroup"
+      value     = setting.value
+      resource  = ""
+    }
+  }
+
+  setting {
+    namespace = "aws:elasticbeanstalk:environment:process:default"
+    name      = "Port"
+    value     = "80"
+    resource  = ""
+  }
+
+  setting {
+    namespace = "aws:elasticbeanstalk:environment:process:default"
+    name      = "HealthCheckPath"
+    value     = "/env"
+    resource  = ""
+  }
+
+  # Transfer keeps the sign-in session in instance memory too, so it follows the app's stickiness choice.
+  setting {
+    namespace = "aws:elasticbeanstalk:environment:process:default"
+    name      = "StickinessEnabled"
+    value     = tostring(var.beanstalk_stickiness_enabled)
+    resource  = ""
+  }
+
+  setting {
+    namespace = "aws:elasticbeanstalk:command"
+    name      = "DeploymentPolicy"
+    value     = "Rolling"
+    resource  = ""
+  }
+
+  # Elastic Beanstalk defaults to a 100% batch, which makes a Rolling deployment take every instance out at once.
+  setting {
+    namespace = "aws:elasticbeanstalk:command"
+    name      = "BatchSizeType"
+    value     = "Fixed"
+    resource  = ""
+  }
+
+  setting {
+    namespace = "aws:elasticbeanstalk:command"
+    name      = "BatchSize"
+    value     = tostring(var.beanstalk_deployment_batch_size)
+    resource  = ""
+  }
+
+  setting {
+    namespace = "aws:elasticbeanstalk:cloudwatch:logs"
+    name      = "StreamLogs"
+    value     = "true"
+    resource  = ""
+  }
+
+  setting {
+    namespace = "aws:elasticbeanstalk:cloudwatch:logs"
+    name      = "RetentionInDays"
+    value     = tostring(var.beanstalk_log_retention_in_days)
+    resource  = ""
+  }
+
+  setting {
+    namespace = "aws:elasticbeanstalk:cloudwatch:logs"
+    name      = "DeleteOnTerminate"
+    value     = "false"
+    resource  = ""
+  }
+
+  dynamic "setting" {
+    for_each = {
+      ListenerEnabled    = "true"
+      Protocol           = "HTTPS"
+      SSLCertificateArns = aws_acm_certificate_validation.transfer[0].certificate_arn
+    }
+
+    content {
+      namespace = "aws:elbv2:listener:443"
+      name      = setting.key
+      value     = setting.value
+      resource  = ""
+    }
+  }
+
+  dynamic "setting" {
+    for_each = var.transfer.environment
+
+    content {
+      namespace = "aws:elasticbeanstalk:application:environment"
+      name      = setting.key
+      value     = setting.value
+      resource  = ""
+    }
+  }
+
+  lifecycle {
+    # Versions are deployed by tools, and managed platform updates move the environment to newer platform versions
+    # on their own; following the variable would roll it back on the next apply.
+    ignore_changes = [version_label, solution_stack_name]
+  }
+}
+
+data "aws_lb_listener" "transfer_http" {
+  count = var.transfer == null ? 0 : 1
+
+  load_balancer_arn = aws_elastic_beanstalk_environment.transfer[0].load_balancers[0]
+  port              = 80
+}
+
+resource "aws_lb_listener_rule" "transfer_http_to_https" {
+  count = var.transfer == null ? 0 : 1
+
+  listener_arn = data.aws_lb_listener.transfer_http[0].arn
+  priority     = 1
+
+  action {
+    type = "redirect"
+
+    redirect {
+      host        = "#{host}"
+      path        = "/#{path}"
+      port        = "443"
+      protocol    = "HTTPS"
+      query       = "#{query}"
+      status_code = "HTTP_301"
+    }
+  }
+
+  condition {
+    host_header {
+      values = [var.transfer.domain]
+    }
+  }
+}
