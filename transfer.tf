@@ -125,6 +125,8 @@ data "aws_iam_policy_document" "transfer" {
     resources = ["arn:${data.aws_partition.current.partition}:ssm:${local.transfer_arn_suffix}:parameter/*/*_marketplace/access_token"]
   }
 
+  # The queues are named literally because this document is not counted and cannot reference the counted resources, so
+  # renaming a queue must change both places.
   statement {
     sid = "SqsTransferPreviewQueue"
     actions = [
@@ -153,8 +155,8 @@ resource "aws_iam_role_policy" "transfer" {
 # --- Preview queue -----------------------------------------------------------------------------------------------
 
 # Outside sqs_queues on purpose: the SqsAppQueues statement in iam.tf grants every queue in that map to the app role,
-# not to the transfer role, so a queue listed there would stay unreachable for transfer. Retention and encryption
-# follow sqs.tf (its defaults, no SSE settings).
+# not to the transfer role, so a queue listed there would stay unreachable for transfer. Retention matches the sqs.tf
+# defaults and there are no SSE settings, like sqs.tf; the 900 s visibility timeout is deliberate, not a default.
 resource "aws_sqs_queue" "transfer_preview_dlq" {
   count = var.transfer == null ? 0 : 1
 
