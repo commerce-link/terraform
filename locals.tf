@@ -186,6 +186,15 @@ locals {
       visibility_timeout_seconds = 30
       message_retention_seconds  = 345600
     }
+    "order-supplier-allocation-queue.fifo" = {
+      fifo_queue                    = true
+      visibility_timeout_seconds    = 120
+      message_retention_seconds     = 345600
+      dlq_name                      = "order-supplier-allocation-dlq.fifo"
+      max_receive_count             = 1
+      dlq_max_message_size          = 1048576
+      dlq_message_retention_seconds = 1209600
+    }
     "order-goods-out-queue.fifo" = {
       fifo_queue                    = true
       visibility_timeout_seconds    = 30
