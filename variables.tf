@@ -620,3 +620,22 @@ variable "cognito_generate_secret" {
   type        = bool
   default     = true
 }
+
+variable "transfer" {
+  description = "CommerceLink Transfer: its own Beanstalk application and environment on its own domain, signing in through the app's Cognito user pool. null leaves it out. environment holds the environment variables of the Transfer environment."
+  type = object({
+    domain                     = string
+    beanstalk_app_name         = string
+    beanstalk_environment_name = string
+    instance_type              = string
+    min_size                   = number
+    max_size                   = number
+    environment                = map(string)
+  })
+  default = null
+
+  validation {
+    condition     = var.transfer == null ? true : !contains(keys(var.transfer.environment), "COGNITO_CLIENT_ID")
+    error_message = "transfer.environment must not set COGNITO_CLIENT_ID: the module sets it to the transfer Cognito client it creates."
+  }
+}

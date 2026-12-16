@@ -307,6 +307,31 @@ feeds in place the taxonomy also rebuilds itself in memory on every start, so
 the taxonomy file upload is a belt-and-braces guarantee rather than a hard
 requirement on feed-enabled environments.
 
+## 5c. CommerceLink Transfer (optional)
+
+Transfer is a separate application with its own Beanstalk environment and domain. It signs users in through the
+app's Cognito user pool and reads the app's store data. Set `transfer` to create it (`null`, the default, creates
+nothing):
+
+```hcl
+transfer = {
+  domain                     = "transfer.example.com"
+  beanstalk_app_name         = "CommerceLink-Prod-Transfer"
+  beanstalk_environment_name = "CommerceLink-Prod-Transfer-env"
+  instance_type              = "t3.small"
+  min_size                   = 1
+  max_size                   = 1
+  environment = {
+    SPRING_PROFILES_ACTIVE = "prod"
+  }
+}
+```
+
+All its resources live in `transfer.tf`: a Cognito app client (secret in `transfer-cognito-client-secret`), an
+instance role, an ACM certificate validated in the `route53_zone_name` zone (required), the DNS record and the
+Beanstalk application and environment. The instance role only reads `Stores` and the marketplace credentials and has
+full access to the `Transfer*` tables; it cannot write the app's data, secrets or parameters.
+
 ## 6. Publish an Elastic Beanstalk Application Version
 
 Upload the source bundle to an S3 artifact bucket, then create an Elastic

@@ -98,3 +98,18 @@ output "app_environment" {
   value       = local.app_environment
   sensitive   = true
 }
+
+output "transfer_cognito_client_id" {
+  description = "Cognito app client ID of CommerceLink Transfer, when transfer is set."
+  value       = one(aws_cognito_user_pool_client.transfer[*].id)
+}
+
+output "transfer_instance_role_arn" {
+  description = "IAM role ARN of the CommerceLink Transfer instances, when transfer is set."
+  value       = one(aws_iam_role.transfer[*].arn)
+}
+
+output "transfer_environment_cname" {
+  description = "Elastic Beanstalk endpoint of the CommerceLink Transfer environment, when transfer is set."
+  value       = one(aws_elastic_beanstalk_environment.transfer[*].cname)
+}

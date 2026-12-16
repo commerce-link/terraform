@@ -134,6 +134,20 @@ scheduler_schedules = {
   }
 }
 
+# CommerceLink Transfer: a separate application on its own domain that signs in through the app's user pool. Leave
+# it out (null) to skip every Transfer resource. Needs route53_zone_name, which validates its certificate.
+transfer = {
+  domain                     = "transfer.commercelink.pl"
+  beanstalk_app_name         = "CommerceLink-Prod-Transfer"
+  beanstalk_environment_name = "CommerceLink-Prod-Transfer-env"
+  instance_type              = "t3.small"
+  min_size                   = 1
+  max_size                   = 1
+  environment = {
+    SPRING_PROFILES_ACTIVE = "prod"
+  }
+}
+
 tags = {
   Owner = "commerce-link"
 }
