@@ -128,7 +128,7 @@ data "aws_iam_policy_document" "transfer" {
   # The queues are named literally because this document is not counted and cannot reference the counted resources, so
   # renaming a queue must change both places.
   statement {
-    sid = "SqsTransferPreviewQueue"
+    sid = "SqsTransferQueues"
     actions = [
       "sqs:ChangeMessageVisibility",
       "sqs:DeleteMessage",
@@ -140,6 +140,8 @@ data "aws_iam_policy_document" "transfer" {
     resources = [
       "arn:${data.aws_partition.current.partition}:sqs:${local.transfer_arn_suffix}:transfer-preview-queue",
       "arn:${data.aws_partition.current.partition}:sqs:${local.transfer_arn_suffix}:transfer-preview-queue-dlq",
+      "arn:${data.aws_partition.current.partition}:sqs:${local.transfer_arn_suffix}:transfer-submission-queue",
+      "arn:${data.aws_partition.current.partition}:sqs:${local.transfer_arn_suffix}:transfer-submission-queue-dlq",
     ]
   }
 }
@@ -152,11 +154,14 @@ resource "aws_iam_role_policy" "transfer" {
   policy = data.aws_iam_policy_document.transfer.json
 }
 
-# --- Preview queue -----------------------------------------------------------------------------------------------
+# --- Queues ------------------------------------------------------------------------------------------------------
 
 # Outside sqs_queues on purpose: the SqsAppQueues statement in iam.tf grants every queue in that map to the app role,
 # not to the transfer role, so a queue listed there would stay unreachable for transfer. Retention matches the sqs.tf
 # defaults and there are no SSE settings, like sqs.tf; the 900 s visibility timeout is deliberate, not a default.
+
+# The preview step takes minutes per message, so the submission step has a queue of its own: a slow preview must not
+# hold up the sends behind it, and each queue gets its own dead-letter queue.
 resource "aws_sqs_queue" "transfer_preview_dlq" {
   count = var.transfer == null ? 0 : 1
 
@@ -172,6 +177,25 @@ resource "aws_sqs_queue" "transfer_preview" {
   message_retention_seconds  = 345600
   redrive_policy = jsonencode({
     deadLetterTargetArn = aws_sqs_queue.transfer_preview_dlq[0].arn
+    maxReceiveCount     = 3
+  })
+}
+
+resource "aws_sqs_queue" "transfer_submission_dlq" {
+  count = var.transfer == null ? 0 : 1
+
+  name                      = "transfer-submission-queue-dlq"
+  message_retention_seconds = 1209600
+}
+
+resource "aws_sqs_queue" "transfer_submission" {
+  count = var.transfer == null ? 0 : 1
+
+  name                       = "transfer-submission-queue"
+  visibility_timeout_seconds = 900
+  message_retention_seconds  = 345600
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.transfer_submission_dlq[0].arn
     maxReceiveCount     = 3
   })
 }
