@@ -124,6 +124,24 @@ data "aws_iam_policy_document" "transfer" {
     actions   = ["ssm:GetParameter"]
     resources = ["arn:${data.aws_partition.current.partition}:ssm:${local.transfer_arn_suffix}:parameter/*/*_marketplace/access_token"]
   }
+
+  # The queues are named literally because this document is not counted and cannot reference the counted resources, so
+  # renaming a queue must change both places.
+  statement {
+    sid = "SqsTransferPreviewQueue"
+    actions = [
+      "sqs:ChangeMessageVisibility",
+      "sqs:DeleteMessage",
+      "sqs:GetQueueAttributes",
+      "sqs:GetQueueUrl",
+      "sqs:ReceiveMessage",
+      "sqs:SendMessage",
+    ]
+    resources = [
+      "arn:${data.aws_partition.current.partition}:sqs:${local.transfer_arn_suffix}:transfer-preview-queue",
+      "arn:${data.aws_partition.current.partition}:sqs:${local.transfer_arn_suffix}:transfer-preview-queue-dlq",
+    ]
+  }
 }
 
 resource "aws_iam_role_policy" "transfer" {
@@ -132,6 +150,30 @@ resource "aws_iam_role_policy" "transfer" {
   name   = "${local.name_prefix}-transfer"
   role   = aws_iam_role.transfer[0].id
   policy = data.aws_iam_policy_document.transfer.json
+}
+
+# --- Preview queue -----------------------------------------------------------------------------------------------
+
+# Outside sqs_queues on purpose: the SqsAppQueues statement in iam.tf grants every queue in that map to the app role,
+# not to the transfer role, so a queue listed there would stay unreachable for transfer. Retention matches the sqs.tf
+# defaults and there are no SSE settings, like sqs.tf; the 900 s visibility timeout is deliberate, not a default.
+resource "aws_sqs_queue" "transfer_preview_dlq" {
+  count = var.transfer == null ? 0 : 1
+
+  name                      = "transfer-preview-queue-dlq"
+  message_retention_seconds = 1209600
+}
+
+resource "aws_sqs_queue" "transfer_preview" {
+  count = var.transfer == null ? 0 : 1
+
+  name                       = "transfer-preview-queue"
+  visibility_timeout_seconds = 900
+  message_retention_seconds  = 345600
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.transfer_preview_dlq[0].arn
+    maxReceiveCount     = 3
+  })
 }
 
 # --- Certificate and DNS -----------------------------------------------------------------------------------------
