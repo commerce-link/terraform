@@ -125,6 +125,24 @@ data "aws_iam_policy_document" "transfer" {
     resources = ["arn:${data.aws_partition.current.partition}:ssm:${local.transfer_arn_suffix}:parameter/*/*_marketplace/access_token"]
   }
 
+  statement {
+    sid = "SecretsManagerTransferChannels"
+    actions = [
+      "secretsmanager:CreateSecret",
+      "secretsmanager:UpdateSecret",
+      "secretsmanager:DeleteSecret",
+      "secretsmanager:GetSecretValue",
+      "secretsmanager:DescribeSecret",
+    ]
+    resources = ["arn:${data.aws_partition.current.partition}:secretsmanager:${local.transfer_arn_suffix}:secret:transfer-channel-*"]
+  }
+
+  statement {
+    sid       = "SsmTransferChannelTokens"
+    actions   = ["ssm:PutParameter", "ssm:GetParameter", "ssm:DeleteParameter"]
+    resources = ["arn:${data.aws_partition.current.partition}:ssm:${local.transfer_arn_suffix}:parameter/transfer-channel-*/*"]
+  }
+
   # The queues are named literally because this document is not counted and cannot reference the counted resources, so
   # renaming a queue must change both places.
   statement {
