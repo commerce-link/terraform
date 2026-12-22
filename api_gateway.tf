@@ -9,7 +9,8 @@ resource "aws_api_gateway_rest_api" "app" {
 
   name                         = coalesce(var.api_gateway_rest_api_name, local.name_prefix)
   disable_execute_api_endpoint = var.api_domain != null && (var.acm_certificate_arn != null || var.create_acm_certificate)
-  binary_media_types           = ["text/csv"]
+  # Read as text by default, a product photo sent to PIM as multipart would arrive damaged.
+  binary_media_types = ["text/csv", "multipart/form-data"]
 
   endpoint_configuration {
     types = ["REGIONAL"]

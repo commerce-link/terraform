@@ -322,15 +322,38 @@ transfer = {
   min_size                   = 1
   max_size                   = 1
   environment = {
+    SERVER_PORT            = "5000"
     SPRING_PROFILES_ACTIVE = "prod"
+    PIM_API_URL            = "https://api.example.com"
   }
 }
 ```
 
 All its resources live in `transfer.tf`: a Cognito app client (secret in `transfer-cognito-client-secret`), an
-instance role, an ACM certificate validated in the `route53_zone_name` zone (required), the DNS record and the
-Beanstalk application and environment. The instance role only reads `Stores` and the marketplace credentials and has
-full access to the `Transfer*` tables; it cannot write the app's data, secrets or parameters.
+instance role, two queues with their dead-letter queues, two secrets with the PIM keys, an ACM certificate validated
+in the `route53_zone_name` zone (required), the DNS record, the Beanstalk application and environment and, with
+`alerts_enabled`, their alarms. The instance role reads `Stores` and the app's marketplace credentials, and has full
+access only to Transfer's own data: the `Transfer*` tables, its queues and the `transfer-channel-*` secrets and
+parameters. It cannot write the app's data, secrets or parameters.
+
+The environment reads the PIM keys from Secrets Manager when an instance starts, so both secrets need a value before
+the environment is created. Create Transfer in two applies (prefix the address with `module.<name>.` when this
+configuration is used as a module):
+
+```bash
+# 1. the empty secrets only
+terraform apply -target='aws_secretsmanager_secret.transfer_pim'
+
+# 2. their values; read them without echo, so that they stay out of the shell history
+read -rs VALUE && aws secretsmanager put-secret-value --secret-id transfer-pim-api-key --secret-string "$VALUE"
+read -rs VALUE && aws secretsmanager put-secret-value --secret-id transfer-pim-transfer-key --secret-string "$VALUE"
+
+# 3. everything else
+terraform apply
+```
+
+`transfer-pim-api-key` holds the API Gateway key and `transfer-pim-transfer-key` the value PIM has in
+`PIM_TRANSFER_API_KEY`. A changed value reaches the application after `aws elasticbeanstalk restart-app-server`.
 
 ## 6. Publish an Elastic Beanstalk Application Version
 
