@@ -56,6 +56,25 @@ resource "aws_secretsmanager_secret_version" "transfer_cognito_client_secret" {
   secret_string = aws_cognito_user_pool_client.transfer[0].client_secret
 }
 
+# --- PIM keys ----------------------------------------------------------------------------------------------------
+
+# Beanstalk reads these two when an instance starts and hands them to the application as environment variables, so a
+# key is neither in the code nor in the state. Terraform creates the secrets empty and the values are set by hand
+# (README, section 5c). An environment created before that has nothing to read.
+locals {
+  transfer_pim_secrets = {
+    PIM_API_KEY          = { name = "transfer-pim-api-key", description = "API Gateway key CommerceLink Transfer calls PIM with." }
+    PIM_TRANSFER_API_KEY = { name = "transfer-pim-transfer-key", description = "x-pim-transfer-key of CommerceLink Transfer, the same value as PIM_TRANSFER_API_KEY of PIM." }
+  }
+}
+
+resource "aws_secretsmanager_secret" "transfer_pim" {
+  for_each = var.transfer == null ? {} : local.transfer_pim_secrets
+
+  name        = each.value.name
+  description = each.value.description
+}
+
 # --- Instance role -----------------------------------------------------------------------------------------------
 
 # Transfer gets its own role instead of the app's, which can write every table, secret and parameter. Transfer only
@@ -118,6 +137,12 @@ data "aws_iam_policy_document" "transfer" {
       "arn:${data.aws_partition.current.partition}:secretsmanager:${local.transfer_arn_suffix}:secret:*_marketplace-*",
       "arn:${data.aws_partition.current.partition}:secretsmanager:${local.transfer_arn_suffix}:secret:transfer-cognito-client-secret-*",
     ]
+  }
+
+  statement {
+    sid       = "SecretsManagerReadPimKeys"
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = ["arn:${data.aws_partition.current.partition}:secretsmanager:${local.transfer_arn_suffix}:secret:transfer-pim-*"]
   }
 
   statement {
@@ -219,6 +244,74 @@ resource "aws_sqs_queue" "transfer_submission" {
   })
 }
 
+# --- Alerts ------------------------------------------------------------------------------------------------------
+
+# The same alarms as the app's in alerts.tf.
+locals {
+  transfer_alerts_enabled = var.alerts_enabled && var.transfer != null
+  transfer_alert_queues = local.transfer_alerts_enabled ? {
+    preview    = { queue = aws_sqs_queue.transfer_preview[0], dlq = aws_sqs_queue.transfer_preview_dlq[0] }
+    submission = { queue = aws_sqs_queue.transfer_submission[0], dlq = aws_sqs_queue.transfer_submission_dlq[0] }
+  } : {}
+}
+
+resource "aws_cloudwatch_metric_alarm" "transfer_sqs_backlog" {
+  for_each = local.transfer_alert_queues
+
+  alarm_name          = "${local.name_prefix}-sqs-backlog-${each.value.queue.name}"
+  alarm_description   = "Queue ${each.value.queue.name} has had more than ${var.alerts_sqs_backlog_threshold} visible messages for 5 minutes. ${local.sqs_console_url}/${urlencode(each.value.queue.url)}"
+  namespace           = "AWS/SQS"
+  metric_name         = "ApproximateNumberOfMessagesVisible"
+  dimensions          = { QueueName = each.value.queue.name }
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 5
+  datapoints_to_alarm = 5
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = var.alerts_sqs_backlog_threshold
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = local.alert_actions
+  ok_actions          = local.alert_actions
+}
+
+resource "aws_cloudwatch_metric_alarm" "transfer_sqs_dlq" {
+  for_each = local.transfer_alert_queues
+
+  alarm_name          = "${local.name_prefix}-sqs-dlq-${each.value.dlq.name}"
+  alarm_description   = "DLQ ${each.value.dlq.name} contains messages that failed processing in ${each.value.queue.name}. The alarm returns to OK only after the DLQ is purged or redriven. ${local.sqs_console_url}/${urlencode(each.value.dlq.url)}"
+  namespace           = "AWS/SQS"
+  metric_name         = "ApproximateNumberOfMessagesVisible"
+  dimensions          = { QueueName = each.value.dlq.name }
+  statistic           = "Maximum"
+  period              = 300
+  evaluation_periods  = 1
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 0
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = local.alert_actions
+  ok_actions          = local.alert_actions
+}
+
+# EnvironmentHealth values are listed at the app's alarm in alerts.tf.
+resource "aws_cloudwatch_metric_alarm" "transfer_environment_health" {
+  count = local.transfer_alerts_enabled ? 1 : 0
+
+  alarm_name          = "${local.name_prefix}-transfer-environment-health"
+  alarm_description   = "Environment ${aws_elastic_beanstalk_environment.transfer[0].name} has been Degraded or Severe for 5 minutes. https://${var.aws_region}.console.aws.amazon.com/elasticbeanstalk/home?region=${var.aws_region}#/environment/health?environmentId=${aws_elastic_beanstalk_environment.transfer[0].id}"
+  namespace           = "AWS/ElasticBeanstalk"
+  metric_name         = "EnvironmentHealth"
+  dimensions          = { EnvironmentName = aws_elastic_beanstalk_environment.transfer[0].name }
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 5
+  datapoints_to_alarm = 5
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  threshold           = 20
+  treat_missing_data  = "missing"
+  alarm_actions       = local.alert_actions
+  ok_actions          = local.alert_actions
+}
+
 # --- Certificate and DNS -----------------------------------------------------------------------------------------
 
 # A certificate of its own, so the app's production certificates are not reissued to add the transfer domain.
@@ -316,6 +409,14 @@ resource "aws_elastic_beanstalk_environment" "transfer" {
     namespace = "aws:elasticbeanstalk:environment"
     name      = "ServiceRole"
     value     = aws_iam_role.beanstalk_service.arn
+    resource  = ""
+  }
+
+  # Off by default for an environment made through the API, and without it there is no EnvironmentHealth to alarm on.
+  setting {
+    namespace = "aws:elasticbeanstalk:healthreporting:system"
+    name      = "SystemType"
+    value     = "enhanced"
     resource  = ""
   }
 
@@ -503,6 +604,20 @@ resource "aws_elastic_beanstalk_environment" "transfer" {
       resource  = ""
     }
   }
+
+  dynamic "setting" {
+    for_each = aws_secretsmanager_secret.transfer_pim
+
+    content {
+      namespace = "aws:elasticbeanstalk:application:environmentsecrets"
+      name      = setting.key
+      value     = setting.value.arn
+      resource  = ""
+    }
+  }
+
+  # The first instance already needs the role's rights to read the PIM keys.
+  depends_on = [aws_iam_role_policy.transfer]
 
   lifecycle {
     # Versions are deployed by tools, and managed platform updates move the environment to newer platform versions
