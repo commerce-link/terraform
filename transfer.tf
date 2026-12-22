@@ -59,8 +59,9 @@ resource "aws_secretsmanager_secret_version" "transfer_cognito_client_secret" {
 # --- Instance role -----------------------------------------------------------------------------------------------
 
 # Transfer gets its own role instead of the app's, which can write every table, secret and parameter. Transfer only
-# reads the app's store data and marketplace credentials: it never writes a store and never refreshes a marketplace
-# token (the app does), so it has no write rights outside its own Transfer* tables.
+# reads the app's store data and marketplace credentials: it never writes a store and never refreshes the app's
+# marketplace tokens. Its write rights cover only its own resources: the Transfer* tables and the channel connections
+# it makes itself (transfer-channel-* secrets and parameters).
 
 resource "aws_iam_role" "transfer" {
   count = var.transfer == null ? 0 : 1
