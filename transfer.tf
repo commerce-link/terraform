@@ -59,8 +59,9 @@ resource "aws_secretsmanager_secret_version" "transfer_cognito_client_secret" {
 # --- Instance role -----------------------------------------------------------------------------------------------
 
 # Transfer gets its own role instead of the app's, which can write every table, secret and parameter. Transfer only
-# reads the app's store data and marketplace credentials: it never writes a store and never refreshes a marketplace
-# token (the app does), so it has no write rights outside its own Transfer* tables.
+# reads the app's store data and marketplace credentials: it never writes a store and never refreshes the app's
+# marketplace tokens. Its write rights cover only its own resources: the Transfer* tables and the channel connections
+# it makes itself (transfer-channel-* secrets and parameters).
 
 resource "aws_iam_role" "transfer" {
   count = var.transfer == null ? 0 : 1
@@ -123,6 +124,24 @@ data "aws_iam_policy_document" "transfer" {
     sid       = "SsmReadMarketplaceAccessTokens"
     actions   = ["ssm:GetParameter"]
     resources = ["arn:${data.aws_partition.current.partition}:ssm:${local.transfer_arn_suffix}:parameter/*/*_marketplace/access_token"]
+  }
+
+  statement {
+    sid = "SecretsManagerTransferChannels"
+    actions = [
+      "secretsmanager:CreateSecret",
+      "secretsmanager:UpdateSecret",
+      "secretsmanager:DeleteSecret",
+      "secretsmanager:GetSecretValue",
+      "secretsmanager:DescribeSecret",
+    ]
+    resources = ["arn:${data.aws_partition.current.partition}:secretsmanager:${local.transfer_arn_suffix}:secret:transfer-channel-*"]
+  }
+
+  statement {
+    sid       = "SsmTransferChannelTokens"
+    actions   = ["ssm:PutParameter", "ssm:GetParameter", "ssm:DeleteParameter"]
+    resources = ["arn:${data.aws_partition.current.partition}:ssm:${local.transfer_arn_suffix}:parameter/transfer-channel-*/*"]
   }
 
   # The queues are named literally because this document is not counted and cannot reference the counted resources, so
