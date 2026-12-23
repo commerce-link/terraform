@@ -246,7 +246,8 @@ resource "aws_sqs_queue" "transfer_submission" {
 
 # --- Alerts ------------------------------------------------------------------------------------------------------
 
-# The same alarms as the app's in alerts.tf.
+# The same alarms as the app's in alerts.tf, and one on the age of messages: each store's work is a single message at a
+# time, so the backlog alarm stays quiet when nothing is being processed.
 locals {
   transfer_alerts_enabled = var.alerts_enabled && var.transfer != null
   transfer_alert_queues = local.transfer_alerts_enabled ? {
@@ -287,6 +288,25 @@ resource "aws_cloudwatch_metric_alarm" "transfer_sqs_dlq" {
   evaluation_periods  = 1
   comparison_operator = "GreaterThanThreshold"
   threshold           = 0
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = local.alert_actions
+  ok_actions          = local.alert_actions
+}
+
+# A healthy message is at most 15 minutes in delay and 15 minutes in processing; 45 minutes are three visibility timeouts.
+resource "aws_cloudwatch_metric_alarm" "transfer_sqs_age" {
+  for_each = local.transfer_alert_queues
+
+  alarm_name          = "${local.name_prefix}-sqs-age-${each.value.queue.name}"
+  alarm_description   = "The oldest message in queue ${each.value.queue.name} has waited for more than 45 minutes, so Transfer is not processing it. ${local.sqs_console_url}/${urlencode(each.value.queue.url)}"
+  namespace           = "AWS/SQS"
+  metric_name         = "ApproximateAgeOfOldestMessage"
+  dimensions          = { QueueName = each.value.queue.name }
+  statistic           = "Maximum"
+  period              = 300
+  evaluation_periods  = 1
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 2700
   treat_missing_data  = "notBreaching"
   alarm_actions       = local.alert_actions
   ok_actions          = local.alert_actions
@@ -620,8 +640,8 @@ resource "aws_elastic_beanstalk_environment" "transfer" {
   depends_on = [aws_iam_role_policy.transfer]
 
   lifecycle {
-    # Versions are deployed by tools, and managed platform updates move the environment to newer platform versions
-    # on their own; following the variable would roll it back on the next apply.
+    # Versions are deployed by tools, and the platform is updated by hand in Beanstalk (managed updates are off);
+    # following the variable would roll it back on the next apply.
     ignore_changes = [version_label, solution_stack_name]
   }
 }
