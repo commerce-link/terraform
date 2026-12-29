@@ -329,12 +329,13 @@ transfer = {
 }
 ```
 
-All its resources live in `transfer.tf`: a Cognito app client (secret in `transfer-cognito-client-secret`), an
-instance role, two queues with their dead-letter queues, two secrets with the PIM keys, an ACM certificate validated
-in the `route53_zone_name` zone (required), the DNS record, the Beanstalk application and environment and, with
-`alerts_enabled`, their alarms. The instance role reads `Stores` and the app's marketplace credentials, and has full
-access only to Transfer's own data: the `Transfer*` tables, its queues and the `transfer-channel-*` secrets and
-parameters. It cannot write the app's data, secrets or parameters.
+All its resources live in `transfer.tf`: a Cognito app client (secret in `transfer-cognito-client-secret`) with
+Cognito's default login page style, an instance role, two queues with their dead-letter queues, two secrets with
+the PIM keys, an ACM certificate validated in the `route53_zone_name` zone (required), the DNS record, the
+Beanstalk application and environment and, with `alerts_enabled`, their alarms. The instance role reads `Stores`
+and the app's marketplace credentials, and has full access only to Transfer's own data: the `Transfer*` tables,
+its queues and the `transfer-channel-*` secrets and parameters. It cannot write the app's data, secrets or
+parameters.
 
 The environment reads the PIM keys from Secrets Manager when an instance starts, so both secrets need a value before
 the environment is created. Create Transfer in two applies (prefix the address with `module.<name>.` when this

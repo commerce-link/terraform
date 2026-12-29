@@ -42,6 +42,16 @@ resource "aws_cognito_user_pool_client" "transfer" {
   depends_on = [aws_cognito_resource_server.app]
 }
 
+# With Cognito's managed login every app client needs a style of its own: without one its sign-in page only says
+# "Login pages unavailable". This is Cognito's default style.
+resource "aws_cognito_managed_login_branding" "transfer" {
+  count = var.transfer == null ? 0 : 1
+
+  client_id                   = aws_cognito_user_pool_client.transfer[0].id
+  user_pool_id                = aws_cognito_user_pool.app.id
+  use_cognito_provided_values = true
+}
+
 resource "aws_secretsmanager_secret" "transfer_cognito_client_secret" {
   count = var.transfer == null ? 0 : 1
 
