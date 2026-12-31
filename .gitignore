@@ -44,3 +44,5 @@ terraform.rc
 # planout
 # Python bytecode left by the lambda tests
 __pycache__/
+# Lambda packages built by terraform
+lambda/*.zip

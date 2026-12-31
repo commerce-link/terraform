@@ -113,3 +113,8 @@ output "transfer_environment_cname" {
   description = "Elastic Beanstalk endpoint of the CommerceLink Transfer environment, when transfer is set."
   value       = one(aws_elastic_beanstalk_environment.transfer[*].cname)
 }
+
+output "register_account_function_name" {
+  description = "Lambda function that creates sign-in accounts for CommerceLink Transfer, when transfer is set."
+  value       = one(aws_lambda_function.register_account[*].function_name)
+}

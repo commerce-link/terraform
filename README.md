@@ -329,32 +329,49 @@ transfer = {
 }
 ```
 
-All its resources live in `transfer.tf`: a Cognito app client (secret in `transfer-cognito-client-secret`) with
-Cognito's default login page style, an instance role, two queues with their dead-letter queues, two secrets with
-the PIM keys, an ACM certificate validated in the `route53_zone_name` zone (required), the DNS record, the
-Beanstalk application and environment and, with `alerts_enabled`, their alarms. The instance role reads `Stores`
-and the app's marketplace credentials, and has full access only to Transfer's own data: the `Transfer*` tables,
-its queues and the `transfer-channel-*` secrets and parameters. It cannot write the app's data, secrets or
-parameters.
+All its resources live in `transfer.tf`, except the account function in `register_account.tf`: a Cognito app client
+(secret in `transfer-cognito-client-secret`) with Cognito's default login page style, an instance role, two queues
+with their dead-letter queues, two secrets with the PIM keys, one with the captcha key, an ACM certificate validated
+in the `route53_zone_name` zone (required), the DNS record, the Beanstalk application and environment, the account
+function with its role and log group and, with `alerts_enabled`, their alarms. The instance role reads `Stores` and
+the app's marketplace credentials, may invoke the account function, and has full access only to Transfer's own data:
+the `Transfer*` tables, its queues and the `transfer-channel-*` secrets and parameters. It cannot write the app's
+data, secrets or parameters.
 
-The environment reads the PIM keys from Secrets Manager when an instance starts, so both secrets need a value before
-the environment is created. Create Transfer in two applies (prefix the address with `module.<name>.` when this
-configuration is used as a module):
+Transfer has no rights to the user pool. Its registration form calls the Lambda function
+`<project_name>-<environment>-register-account`, which makes an account with the `ADMIN` role and a new store number
+for an e-mail address that is not confirmed yet. It cannot choose another role or an existing store, and it never
+touches an account with a confirmed address; its own role allows only reading, creating, setting the password of and
+deleting users of this one pool, and writing its logs. The code is `lambda/register-account/handler.py`, packaged by
+Terraform; its tests need Python with `boto3` and run without AWS access:
+
+```bash
+cd lambda/register-account && python -m unittest
+```
+
+The environment reads the PIM keys and the captcha key from Secrets Manager when an instance starts, so these secrets
+need a value before the environment refers to them. Create Transfer in two applies (prefix the address with
+`module.<name>.` when this configuration is used as a module):
 
 ```bash
 # 1. the empty secrets only
-terraform apply -target='aws_secretsmanager_secret.transfer_pim'
+terraform apply -target='aws_secretsmanager_secret.transfer_pim' -target='aws_secretsmanager_secret.transfer_captcha'
 
 # 2. their values; read them without echo, so that they stay out of the shell history
 read -rs VALUE && aws secretsmanager put-secret-value --secret-id transfer-pim-api-key --secret-string "$VALUE"
 read -rs VALUE && aws secretsmanager put-secret-value --secret-id transfer-pim-transfer-key --secret-string "$VALUE"
+read -rs VALUE && aws secretsmanager put-secret-value --secret-id transfer-captcha-secret-key --secret-string "$VALUE"
 
 # 3. everything else
 terraform apply
 ```
 
-`transfer-pim-api-key` holds the API Gateway key and `transfer-pim-transfer-key` the value PIM has in
-`PIM_TRANSFER_API_KEY`. A changed value reaches the application after `aws elasticbeanstalk restart-app-server`.
+An existing Transfer environment goes through the same order when a new secret is added: the secret alone, its value,
+then everything else.
+
+`transfer-pim-api-key` holds the API Gateway key, `transfer-pim-transfer-key` the value PIM has in
+`PIM_TRANSFER_API_KEY` and `transfer-captcha-secret-key` the secret key of the Turnstile widget on the registration
+form. A changed value reaches the application after `aws elasticbeanstalk restart-app-server`.
 
 ## 6. Publish an Elastic Beanstalk Application Version
 
