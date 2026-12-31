@@ -339,23 +339,42 @@ the `Transfer*` tables, its queues and the `transfer-channel-*` secrets and para
 data, secrets or parameters.
 
 Transfer has no rights to the user pool. Its registration form calls the Lambda function
-`<project_name>-<environment>-register-account`, which makes an account with the `ADMIN` role and a new store number
-for an e-mail address that is not confirmed yet. It cannot choose another role or an existing store, and it never
-touches an account with a confirmed address; its own role allows only reading, creating, setting the password of and
-deleting users of this one pool, and writing its logs. The code is `lambda/register-account/handler.py`, packaged by
-Terraform; its tests need Python with `boto3` and run without AWS access:
+`<project_name>-<environment>-register-account`, which makes an account with the `ADMIN` role and a new store number.
+The caller cannot choose another role or an existing store. The function's own role allows only reading, creating,
+setting the password of and deleting users of this one pool, and writing its logs. The code is
+`lambda/register-account/handler.py`, packaged by Terraform; its tests need Python with `boto3` and run without AWS
+access:
 
 ```bash
 cd lambda/register-account && python -m unittest
 ```
 
-The environment reads the PIM keys and the captcha key from Secrets Manager when an instance starts, so these secrets
-need a value before the environment refers to them. Create Transfer in two applies (prefix the address with
-`module.<name>.` when this configuration is used as a module):
+When the address already has an account, the function leaves it alone, unless it is an abandoned registration: then it
+deletes the account, creates a new one with a new store number and logs the old number. An abandoned registration meets
+all of these: the status is `CONFIRMED`, `email_verified` is `false`, the role is `ADMIN`, `name` equals the e-mail and
+the account is enabled. Give a store admin made by hand `email_verified=true`.
+
+A failed call can leave an account without a password: every response to its creation was lost, its removal failed, or
+the function was stopped before the password was set. That address is then blocked, because registering again answers
+that the account exists and a password reset needs a confirmed address. After the function's alarm, list such accounts:
 
 ```bash
-# 1. the empty secrets only
-terraform apply -target='aws_secretsmanager_secret.transfer_pim' -target='aws_secretsmanager_secret.transfer_captcha'
+aws cognito-idp list-users --user-pool-id <user-pool-id> --filter 'cognito:user_status = "FORCE_CHANGE_PASSWORD"'
+```
+
+Delete the one created at the time of the alarm whose `name` equals its e-mail and whose `email_verified` is `false`
+(`aws cognito-idp admin-delete-user --user-pool-id <user-pool-id> --username <Username>`). An invited user has no such
+name; leave it.
+
+The environment reads the PIM keys and the captcha key from Secrets Manager when an instance starts, so these secrets
+need a value before the environment refers to them. Create Transfer in two applies (prefix the address with
+`module.<name>.` when this configuration is used as a module). An existing installation runs `terraform init` first,
+because of the new `archive` provider.
+
+```bash
+# 1. the empty secrets, and the instance role's policy so that it can read them before the environment needs them
+terraform apply -target='aws_secretsmanager_secret.transfer_pim' -target='aws_secretsmanager_secret.transfer_captcha' \
+  -target='aws_iam_role_policy.transfer'
 
 # 2. their values; read them without echo, so that they stay out of the shell history
 read -rs VALUE && aws secretsmanager put-secret-value --secret-id transfer-pim-api-key --secret-string "$VALUE"
@@ -366,8 +385,8 @@ read -rs VALUE && aws secretsmanager put-secret-value --secret-id transfer-captc
 terraform apply
 ```
 
-An existing Transfer environment goes through the same order when a new secret is added: the secret alone, its value,
-then everything else.
+An existing Transfer environment goes through the same order when a new secret is added: the secret and the policy,
+the value, then everything else.
 
 `transfer-pim-api-key` holds the API Gateway key, `transfer-pim-transfer-key` the value PIM has in
 `PIM_TRANSFER_API_KEY` and `transfer-captcha-secret-key` the secret key of the Turnstile widget on the registration

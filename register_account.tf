@@ -93,7 +93,7 @@ resource "aws_cloudwatch_metric_alarm" "register_account_errors" {
   count = local.transfer_alerts_enabled ? 1 : 0
 
   alarm_name          = "${local.register_account_name}-errors"
-  alarm_description   = "Function ${aws_lambda_function.register_account[0].function_name} has failed, so a registration in Transfer did not go through. https://${var.aws_region}.console.aws.amazon.com/lambda/home?region=${var.aws_region}#/functions/${aws_lambda_function.register_account[0].function_name}?tab=monitoring"
+  alarm_description   = "Function ${aws_lambda_function.register_account[0].function_name} has failed, so a registration in Transfer did not go through. The address may now be blocked: see README, section 5c. https://${var.aws_region}.console.aws.amazon.com/lambda/home?region=${var.aws_region}#/functions/${aws_lambda_function.register_account[0].function_name}?tab=monitoring"
   namespace           = "AWS/Lambda"
   metric_name         = "Errors"
   dimensions          = { FunctionName = aws_lambda_function.register_account[0].function_name }

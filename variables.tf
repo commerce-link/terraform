@@ -129,7 +129,7 @@ variable "beanstalk_ssl_certificate_arn" {
 }
 
 variable "beanstalk_log_retention_in_days" {
-  description = "CloudWatch log retention in days for Elastic Beanstalk instance logs."
+  description = "CloudWatch log retention in days for Elastic Beanstalk instance logs and the log of the Transfer account function."
   type        = number
   default     = 7
 }
