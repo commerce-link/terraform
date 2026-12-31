@@ -6,9 +6,12 @@ import secrets
 import string
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
-cognito = boto3.client("cognito-idp")
+# Short enough for a hung password call and then the rollback to end within the function's 15 s timeout.
+cognito = boto3.client("cognito-idp", config=Config(
+    connect_timeout=1, read_timeout=2, retries={"total_max_attempts": 2, "mode": "standard"}))
 
 EMAIL_FORMAT = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 
@@ -34,30 +37,46 @@ def _register(email, password):
     account = {"UserPoolId": os.environ["USER_POOL_ID"], "Username": email}
     store_id = _store_number()
     try:
-        _create(account, store_id)
+        user_id = _create_replacing_abandoned(account, store_id)
     except cognito.exceptions.InvalidParameterException:
         return {"status": "INVALID_EMAIL"}
-    except cognito.exceptions.UsernameExistsException:
-        if not _is_abandoned(account):
-            return {"status": "EMAIL_EXISTS"}
-        cognito.admin_delete_user(**account)
-        _create(account, store_id)
-    return _set_password(account, password, store_id)
+    if user_id is None:
+        return {"status": "EMAIL_EXISTS"}
+    # By id from here on: the e-mail may point at another call's account a moment later.
+    return _set_password({**account, "Username": user_id}, password, store_id)
+
+
+def _create_replacing_abandoned(account, store_id):
+    """The id of the account made by this call, or None when the address belongs to someone else."""
+    for may_replace in (True, False):
+        try:
+            return _create(account, store_id)
+        except cognito.exceptions.UsernameExistsException:
+            user = cognito.admin_get_user(**account)
+            attributes = {attribute["Name"]: attribute["Value"] for attribute in user["UserAttributes"]}
+            # Our own number: Cognito created the account, the response was lost and the retry found it.
+            if attributes.get("custom:storeId") == store_id:
+                return user["Username"]
+            if not (may_replace and _is_abandoned(user["UserStatus"], attributes)):
+                return None
+            cognito.admin_delete_user(**{**account, "Username": user["Username"]})
 
 
 def _create(account, store_id):
     email = account["Username"]
     attributes = {"email": email, "email_verified": "false", "name": email,
                   "custom:role": "ADMIN", "custom:storeId": store_id}
-    cognito.admin_create_user(**account, MessageAction="SUPPRESS", UserAttributes=[
+    response = cognito.admin_create_user(**account, MessageAction="SUPPRESS", UserAttributes=[
         {"Name": name, "Value": value} for name, value in attributes.items()])
+    return response["User"]["Username"]
 
 
-def _is_abandoned(account):
-    """A registration whose address was never confirmed; invited users have another status."""
-    user = cognito.admin_get_user(**account)
-    attributes = {attribute["Name"]: attribute["Value"] for attribute in user["UserAttributes"]}
-    return user["UserStatus"] == "CONFIRMED" and attributes.get("email_verified") == "false"
+def _is_abandoned(status, attributes):
+    """A registration whose address was never confirmed.
+
+    An invited user gets the same status at the first sign-in, so from then on only email_verified protects them.
+    """
+    return status == "CONFIRMED" and attributes.get("email_verified") == "false"
 
 
 def _set_password(account, password, store_id):
