@@ -57,9 +57,11 @@ def _create_replacing_abandoned(account, store_id):
             # Our own number: Cognito created the account, the response was lost and the retry found it.
             if attributes.get("custom:storeId") == store_id:
                 return user["Username"]
-            if not (may_replace and _is_abandoned(user["UserStatus"], attributes)):
+            if not (may_replace and _is_abandoned(user, attributes, account["Username"])):
                 return None
             cognito.admin_delete_user(**{**account, "Username": user["Username"]})
+            # The deletion cannot be undone, and this is the only record of whose data the old number held.
+            print(json.dumps({"replacedStoreId": attributes.get("custom:storeId")}))
 
 
 def _create(account, store_id):
@@ -71,12 +73,18 @@ def _create(account, store_id):
     return response["User"]["Username"]
 
 
-def _is_abandoned(status, attributes):
-    """A registration whose address was never confirmed.
+def _is_abandoned(user, attributes, email):
+    """A self-registration whose address was never confirmed, so that nobody can have relied on the account.
 
-    An invited user gets the same status at the first sign-in, so from then on only email_verified protects them.
+    Each condition spares an account a public form must not delete: an invited one, one with a confirmed address, one
+    of another role, one made by hand (only a self-registration has the e-mail as its name) and one an operator
+    disabled. An invited user gets the CONFIRMED status at the first sign-in, so the status alone protects nobody.
     """
-    return status == "CONFIRMED" and attributes.get("email_verified") == "false"
+    return (user["UserStatus"] == "CONFIRMED"
+            and attributes.get("email_verified") == "false"
+            and attributes.get("custom:role") == "ADMIN"
+            and attributes.get("name") == email
+            and user.get("Enabled") is True)
 
 
 def _set_password(account, password, store_id):

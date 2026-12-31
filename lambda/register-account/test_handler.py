@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import unittest
 from contextlib import redirect_stdout
@@ -17,6 +18,9 @@ NUMBER = "abc123def4"
 ACCOUNT = {"UserPoolId": POOL, "Username": EMAIL}
 OLD_ACCOUNT = {"UserPoolId": POOL, "Username": "sub-1"}
 OWN_ACCOUNT = {"UserPoolId": POOL, "Username": "sub-2"}
+OLD_NUMBER = "old0000000"
+# What Cognito holds after a registration whose e-mail was never confirmed.
+ABANDONED = {"email_verified": "false", "custom:role": "ADMIN", "name": EMAIL, "custom:storeId": OLD_NUMBER}
 CREATED_USER = {"User": {"Username": "sub-2"}}
 NEW_ACCOUNT = {**ACCOUNT, "MessageAction": "SUPPRESS", "UserAttributes": [
     {"Name": "email", "Value": EMAIL}, {"Name": "email_verified", "Value": "false"},
@@ -36,13 +40,24 @@ class RegisterAccountTest(unittest.TestCase):
         self.addCleanup(setattr, handler, "_store_number", original)
 
     def register(self, **event):
+        event = {"email": EMAIL, "password": PASSWORD, **event}
         self.log = io.StringIO()
-        with redirect_stdout(self.log):
-            return handler.handler({"email": EMAIL, "password": PASSWORD, **event}, None)
+        try:
+            with redirect_stdout(self.log):
+                return handler.handler(event, None)
+        finally:
+            self.assert_not_logged(event["email"], event["password"])
 
-    def account_exists(self, status, user_id="sub-1", **attributes):
+    def assert_not_logged(self, email, password):
+        normalised = email.strip().lower() if isinstance(email, str) else email
+        for value in (email, normalised, password):
+            if value:
+                self.assertNotIn(str(value), self.log.getvalue())
+
+    def account_exists(self, status, user_id="sub-1", enabled=True, **attributes):
         self.cognito.add_client_error("admin_create_user", "UsernameExistsException", expected_params=NEW_ACCOUNT)
-        self.cognito.add_response("admin_get_user", {"Username": user_id, "UserStatus": status, "UserAttributes": [
+        self.cognito.add_response("admin_get_user", {"Username": user_id, "UserStatus": status, **({} if enabled is None else {
+            "Enabled": enabled}), "UserAttributes": [
             {"Name": name, "Value": value} for name, value in attributes.items()]}, ACCOUNT)
 
     def account_is_created(self):
@@ -63,32 +78,45 @@ class RegisterAccountTest(unittest.TestCase):
         self.assertEqual({"status": "CREATED", "storeId": NUMBER}, result)
 
     def test_leaves_every_account_that_is_not_an_abandoned_registration(self):
-        for status, attributes in (("CONFIRMED", {"email_verified": "true"}), ("CONFIRMED", {}),
-                                   ("FORCE_CHANGE_PASSWORD", {"email_verified": "false"}),
-                                   ("FORCE_CHANGE_PASSWORD", {"custom:storeId": "other00000"})):
-            with self.subTest(status=status, attributes=attributes):
-                self.account_exists(status, **attributes)
+        def without(name):
+            return {key: value for key, value in ABANDONED.items() if key != name}
+
+        for case, status, enabled, attributes in (
+                ("invited, not signed in yet", "FORCE_CHANGE_PASSWORD", True, ABANDONED),
+                ("confirmed address", "CONFIRMED", True, {**ABANDONED, "email_verified": "true"}),
+                ("unknown address state", "CONFIRMED", True, without("email_verified")),
+                ("super admin", "CONFIRMED", True, {**ABANDONED, "custom:role": "SUPER_ADMIN"}),
+                ("store user", "CONFIRMED", True, {**ABANDONED, "custom:role": "USER"}),
+                ("no role", "CONFIRMED", True, without("custom:role")),
+                ("made by hand", "CONFIRMED", True, without("name")),
+                ("named by hand", "CONFIRMED", True, {**ABANDONED, "name": "Jan"}),
+                ("disabled", "CONFIRMED", False, ABANDONED),
+                ("unknown enabled state", "CONFIRMED", None, ABANDONED)):
+            with self.subTest(case):
+                self.account_exists(status, enabled=enabled, **attributes)
                 self.assertEqual({"status": "EMAIL_EXISTS"}, self.register())
                 self.cognito.assert_no_pending_responses()
 
     def test_replaces_an_abandoned_registration(self):
-        self.account_exists("CONFIRMED", email_verified="false")
+        self.account_exists("CONFIRMED", **ABANDONED)
         self.cognito.add_response("admin_delete_user", {}, OLD_ACCOUNT)
         self.account_is_created()
         self.assertEqual({"status": "CREATED", "storeId": NUMBER}, self.register())
+        self.assertIn({"replacedStoreId": OLD_NUMBER},
+                      [json.loads(line) for line in self.log.getvalue().splitlines()])
         self.cognito.assert_no_pending_responses()
 
     def test_fails_when_another_call_removed_the_abandoned_registration_first(self):
-        self.account_exists("CONFIRMED", email_verified="false")
+        self.account_exists("CONFIRMED", **ABANDONED)
         self.cognito.add_client_error("admin_delete_user", "UserNotFoundException", expected_params=OLD_ACCOUNT)
         with self.assertRaises(RuntimeError):
             self.register()
         self.cognito.assert_no_pending_responses()
 
     def test_leaves_the_account_another_call_created_during_the_replacement(self):
-        self.account_exists("CONFIRMED", email_verified="false")
+        self.account_exists("CONFIRMED", **ABANDONED)
         self.cognito.add_response("admin_delete_user", {}, OLD_ACCOUNT)
-        self.account_exists("CONFIRMED", "sub-3", email_verified="false")
+        self.account_exists("CONFIRMED", "sub-3", **ABANDONED)
         self.assertEqual({"status": "EMAIL_EXISTS"}, self.register())
         self.cognito.assert_no_pending_responses()
 
@@ -99,7 +127,7 @@ class RegisterAccountTest(unittest.TestCase):
         self.cognito.assert_no_pending_responses()
 
     def test_finishes_the_replacement_whose_creation_response_was_lost(self):
-        self.account_exists("CONFIRMED", email_verified="false")
+        self.account_exists("CONFIRMED", **ABANDONED)
         self.cognito.add_response("admin_delete_user", {}, OLD_ACCOUNT)
         self.account_exists("FORCE_CHANGE_PASSWORD", "sub-2", **{"custom:storeId": NUMBER})
         self.password_is_set()
@@ -152,9 +180,9 @@ class RegisterAccountTest(unittest.TestCase):
             self.register()
         self.assertIn("InternalErrorException", self.log.getvalue())
         self.assertTrue(failure.exception.__suppress_context__)
-        for text in (self.log.getvalue(), str(failure.exception)):
-            self.assertNotIn(EMAIL, text)
-            self.assertNotIn(PASSWORD, text)
+        self.assertIsNone(failure.exception.__cause__)
+        self.assertNotIn(EMAIL, str(failure.exception))
+        self.assertNotIn(PASSWORD, str(failure.exception))
 
 
 class ClientTimeoutTest(unittest.TestCase):
