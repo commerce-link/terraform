@@ -329,32 +329,68 @@ transfer = {
 }
 ```
 
-All its resources live in `transfer.tf`: a Cognito app client (secret in `transfer-cognito-client-secret`) with
-Cognito's default login page style, an instance role, two queues with their dead-letter queues, two secrets with
-the PIM keys, an ACM certificate validated in the `route53_zone_name` zone (required), the DNS record, the
-Beanstalk application and environment and, with `alerts_enabled`, their alarms. The instance role reads `Stores`
-and the app's marketplace credentials, and has full access only to Transfer's own data: the `Transfer*` tables,
-its queues and the `transfer-channel-*` secrets and parameters. It cannot write the app's data, secrets or
-parameters.
+All its resources live in `transfer.tf`, except the account function in `register_account.tf`: a Cognito app client
+(secret in `transfer-cognito-client-secret`) with Cognito's default login page style, an instance role, two queues
+with their dead-letter queues, two secrets with the PIM keys, one with the captcha key, an ACM certificate validated
+in the `route53_zone_name` zone (required), the DNS record, the Beanstalk application and environment, the account
+function with its role and log group and, with `alerts_enabled`, their alarms. The instance role reads `Stores` and
+the app's marketplace credentials, may invoke the account function, and has full access only to Transfer's own data:
+the `Transfer*` tables, its queues and the `transfer-channel-*` secrets and parameters. It cannot write the app's
+data, secrets or parameters.
 
-The environment reads the PIM keys from Secrets Manager when an instance starts, so both secrets need a value before
-the environment is created. Create Transfer in two applies (prefix the address with `module.<name>.` when this
-configuration is used as a module):
+Transfer has no rights to the user pool. Its registration form calls the Lambda function
+`<project_name>-<environment>-register-account`, which makes an account with the `ADMIN` role and a new store number.
+The caller cannot choose another role or an existing store. The function's own role allows only reading, creating,
+setting the password of and deleting users of this one pool, and writing its logs. The code is
+`lambda/register-account/handler.py`, packaged by Terraform; its tests need Python with `boto3` and run without AWS
+access:
 
 ```bash
-# 1. the empty secrets only
-terraform apply -target='aws_secretsmanager_secret.transfer_pim'
+cd lambda/register-account && python -m unittest
+```
+
+When the address already has an account, the function leaves it alone, unless it is an abandoned registration: then it
+deletes the account, creates a new one with a new store number and logs the old number. An abandoned registration meets
+all of these: the status is `CONFIRMED`, `email_verified` is `false`, the role is `ADMIN`, `name` equals the e-mail and
+the account is enabled. Give a store admin made by hand `email_verified=true`.
+
+A failed call can leave an account without a password: every response to its creation was lost, its removal failed, or
+the function was stopped before the password was set. That address is then blocked, because registering again answers
+that the account exists and a password reset needs a confirmed address. After the function's alarm, list such accounts:
+
+```bash
+aws cognito-idp list-users --user-pool-id <user-pool-id> --filter 'cognito:user_status = "FORCE_CHANGE_PASSWORD"'
+```
+
+Delete the one created at the time of the alarm whose `name` equals its e-mail and whose `email_verified` is `false`
+(`aws cognito-idp admin-delete-user --user-pool-id <user-pool-id> --username <Username>`). An invited user has no such
+name; leave it.
+
+The environment reads the PIM keys and the captcha key from Secrets Manager when an instance starts, so these secrets
+need a value before the environment refers to them. Create Transfer in two applies (prefix the address with
+`module.<name>.` when this configuration is used as a module). An existing installation runs `terraform init` first,
+because of the new `archive` provider.
+
+```bash
+# 1. the empty secrets, and the instance role's policy so that it can read them before the environment needs them
+terraform apply -target='aws_secretsmanager_secret.transfer_pim' -target='aws_secretsmanager_secret.transfer_captcha' \
+  -target='aws_iam_role_policy.transfer'
 
 # 2. their values; read them without echo, so that they stay out of the shell history
 read -rs VALUE && aws secretsmanager put-secret-value --secret-id transfer-pim-api-key --secret-string "$VALUE"
 read -rs VALUE && aws secretsmanager put-secret-value --secret-id transfer-pim-transfer-key --secret-string "$VALUE"
+read -rs VALUE && aws secretsmanager put-secret-value --secret-id transfer-captcha-secret-key --secret-string "$VALUE"
 
 # 3. everything else
 terraform apply
 ```
 
-`transfer-pim-api-key` holds the API Gateway key and `transfer-pim-transfer-key` the value PIM has in
-`PIM_TRANSFER_API_KEY`. A changed value reaches the application after `aws elasticbeanstalk restart-app-server`.
+An existing Transfer environment goes through the same order when a new secret is added: the secret and the policy,
+the value, then everything else.
+
+`transfer-pim-api-key` holds the API Gateway key, `transfer-pim-transfer-key` the value PIM has in
+`PIM_TRANSFER_API_KEY` and `transfer-captcha-secret-key` the secret key of the Turnstile widget on the registration
+form. A changed value reaches the application after `aws elasticbeanstalk restart-app-server`.
 
 ## 6. Publish an Elastic Beanstalk Application Version
 

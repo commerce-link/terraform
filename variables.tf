@@ -129,7 +129,7 @@ variable "beanstalk_ssl_certificate_arn" {
 }
 
 variable "beanstalk_log_retention_in_days" {
-  description = "CloudWatch log retention in days for Elastic Beanstalk instance logs."
+  description = "CloudWatch log retention in days for Elastic Beanstalk instance logs and the log of the Transfer account function."
   type        = number
   default     = 7
 }
@@ -635,12 +635,12 @@ variable "transfer" {
   default = null
 
   validation {
-    condition     = var.transfer == null ? true : !contains(keys(var.transfer.environment), "COGNITO_CLIENT_ID")
-    error_message = "transfer.environment must not set COGNITO_CLIENT_ID: the module sets it to the transfer Cognito client it creates."
+    condition     = var.transfer == null ? true : length(setintersection(keys(var.transfer.environment), ["COGNITO_CLIENT_ID", "REGISTER_ACCOUNT_FUNCTION"])) == 0
+    error_message = "transfer.environment must not set COGNITO_CLIENT_ID or REGISTER_ACCOUNT_FUNCTION: the module sets them to the transfer Cognito client and the account function it creates."
   }
 
   validation {
-    condition     = var.transfer == null ? true : length(setintersection(keys(var.transfer.environment), ["PIM_API_KEY", "PIM_TRANSFER_API_KEY"])) == 0
-    error_message = "transfer.environment must not set PIM_API_KEY or PIM_TRANSFER_API_KEY: the environment reads them from the transfer-pim-* secrets."
+    condition     = var.transfer == null ? true : length(setintersection(keys(var.transfer.environment), ["PIM_API_KEY", "PIM_TRANSFER_API_KEY", "TRANSFER_CAPTCHA_SECRET_KEY"])) == 0
+    error_message = "transfer.environment must not set PIM_API_KEY, PIM_TRANSFER_API_KEY or TRANSFER_CAPTCHA_SECRET_KEY: the environment reads them from the transfer-pim-* and transfer-captcha-secret-key secrets."
   }
 }

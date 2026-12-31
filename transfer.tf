@@ -2,8 +2,9 @@
 # users in through the app's Cognito user pool and reads the app's store data, but runs in its own Beanstalk
 # environment on its own domain.
 #
-# Everything lives in this file and is switched on by var.transfer, so that the imported production state of the
-# app resources stays untouched: no app resource is changed, renamed or turned into a counted one.
+# Everything lives in this file, except the function that creates accounts (register_account.tf), and is switched on by
+# var.transfer, so that the imported production state of the app resources stays untouched: no app resource is changed,
+# renamed or turned into a counted one.
 
 # --- Sign-in -----------------------------------------------------------------------------------------------------
 
@@ -85,6 +86,16 @@ resource "aws_secretsmanager_secret" "transfer_pim" {
   description = each.value.description
 }
 
+# --- Captcha key -------------------------------------------------------------------------------------------------
+
+# Read and set the same way as the PIM keys.
+resource "aws_secretsmanager_secret" "transfer_captcha" {
+  count = var.transfer == null ? 0 : 1
+
+  name        = "transfer-captcha-secret-key"
+  description = "Turnstile secret key of the CommerceLink Transfer registration form."
+}
+
 # --- Instance role -----------------------------------------------------------------------------------------------
 
 # Transfer gets its own role instead of the app's, which can write every table, secret and parameter. Transfer only
@@ -150,9 +161,12 @@ data "aws_iam_policy_document" "transfer" {
   }
 
   statement {
-    sid       = "SecretsManagerReadPimKeys"
-    actions   = ["secretsmanager:GetSecretValue"]
-    resources = ["arn:${data.aws_partition.current.partition}:secretsmanager:${local.transfer_arn_suffix}:secret:transfer-pim-*"]
+    sid     = "SecretsManagerReadEnvironmentSecrets"
+    actions = ["secretsmanager:GetSecretValue"]
+    resources = [
+      "arn:${data.aws_partition.current.partition}:secretsmanager:${local.transfer_arn_suffix}:secret:transfer-pim-*",
+      "arn:${data.aws_partition.current.partition}:secretsmanager:${local.transfer_arn_suffix}:secret:transfer-captcha-secret-key-*",
+    ]
   }
 
   statement {
@@ -177,6 +191,13 @@ data "aws_iam_policy_document" "transfer" {
     sid       = "SsmTransferChannelTokens"
     actions   = ["ssm:PutParameter", "ssm:GetParameter", "ssm:DeleteParameter"]
     resources = ["arn:${data.aws_partition.current.partition}:ssm:${local.transfer_arn_suffix}:parameter/transfer-channel-*/*"]
+  }
+
+  # Named literally for the same reason as the queues below.
+  statement {
+    sid       = "LambdaRegisterAccount"
+    actions   = ["lambda:InvokeFunction"]
+    resources = ["arn:${data.aws_partition.current.partition}:lambda:${local.transfer_arn_suffix}:function:${local.register_account_name}"]
   }
 
   # The queues are named literally because this document is not counted and cannot reference the counted resources, so
@@ -619,12 +640,13 @@ resource "aws_elastic_beanstalk_environment" "transfer" {
     }
   }
 
-  # The client id is the module's: it belongs to the client created above, so the module's entry comes last and
-  # wins the merge. The transfer variable's validation rejects the key, so a value set in the environment map fails
-  # the plan instead of being dropped without a word.
+  # The client id and the function name are the module's: they belong to the client created above and the account
+  # function, so the module's entries come last and win the merge. The transfer variable's validation rejects both keys,
+  # so a value set in the environment map fails the plan instead of being dropped without a word.
   dynamic "setting" {
     for_each = merge(var.transfer.environment, {
-      COGNITO_CLIENT_ID = aws_cognito_user_pool_client.transfer[0].id
+      COGNITO_CLIENT_ID         = aws_cognito_user_pool_client.transfer[0].id
+      REGISTER_ACCOUNT_FUNCTION = local.register_account_name
     })
 
     content {
@@ -636,7 +658,9 @@ resource "aws_elastic_beanstalk_environment" "transfer" {
   }
 
   dynamic "setting" {
-    for_each = aws_secretsmanager_secret.transfer_pim
+    for_each = merge(aws_secretsmanager_secret.transfer_pim, {
+      TRANSFER_CAPTCHA_SECRET_KEY = aws_secretsmanager_secret.transfer_captcha[0]
+    })
 
     content {
       namespace = "aws:elasticbeanstalk:application:environmentsecrets"
@@ -646,7 +670,7 @@ resource "aws_elastic_beanstalk_environment" "transfer" {
     }
   }
 
-  # The first instance already needs the role's rights to read the PIM keys.
+  # The first instance already needs the role's rights to read the secrets.
   depends_on = [aws_iam_role_policy.transfer]
 
   lifecycle {
