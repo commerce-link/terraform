@@ -13,6 +13,8 @@ from botocore.exceptions import ClientError
 cognito = boto3.client("cognito-idp", config=Config(
     connect_timeout=1, read_timeout=2, retries={"total_max_attempts": 2, "mode": "standard"}))
 
+# The longest Cognito username; checked first, as the time to match EMAIL_FORMAT grows with the square of the length.
+EMAIL_MAX_LENGTH = 128
 EMAIL_FORMAT = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 
 
@@ -30,7 +32,7 @@ def handler(event, context):
 
 def _register(email, password):
     email = email.strip().lower() if isinstance(email, str) else ""
-    if not EMAIL_FORMAT.fullmatch(email):
+    if len(email) > EMAIL_MAX_LENGTH or not EMAIL_FORMAT.fullmatch(email):
         return {"status": "INVALID_EMAIL"}
     if not isinstance(password, str) or not password:
         return {"status": "WEAK_PASSWORD"}

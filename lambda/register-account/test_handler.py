@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import time
 import unittest
 from contextlib import redirect_stdout
 
@@ -165,6 +166,22 @@ class RegisterAccountTest(unittest.TestCase):
         for password in ("", None, 12345678):
             with self.subTest(password=password):
                 self.assertEqual({"status": "WEAK_PASSWORD"}, self.register(password=password))
+
+    def test_accepts_an_address_of_128_characters_once_normalised(self):
+        self.cognito.add_response("admin_create_user", CREATED_USER)
+        self.password_is_set()
+        address = "a" * 116 + "@example.com"
+        self.assertEqual({"status": "CREATED", "storeId": NUMBER}, self.register(email=f"  {address}  "))
+        self.cognito.assert_no_pending_responses()
+
+    def test_refuses_a_too_long_address_without_asking_cognito(self):
+        self.assertEqual({"status": "INVALID_EMAIL"}, self.register(email="a" * 117 + "@example.com"))
+
+    def test_refuses_a_very_long_address_at_once(self):
+        # Matching the pattern against this one takes seconds, as its time grows with the square of the length.
+        started = time.monotonic()
+        self.assertEqual({"status": "INVALID_EMAIL"}, self.register(email="a@" + "." * 20_000 + "@"))
+        self.assertLess(time.monotonic() - started, 0.5)
 
     def test_email_refused_by_cognito_is_invalid(self):
         self.cognito.add_client_error("admin_create_user", "InvalidParameterException")
